@@ -31,6 +31,8 @@ import me.lorenzo0111.pluginslib.database.connection.JavaConnection;
 import me.lorenzo0111.pluginslib.database.query.Queries;
 import me.lorenzo0111.pluginslib.scheduler.IScheduler;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.sql.*;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -78,9 +80,7 @@ public class Table {
             columns.forEach(column -> query.append(String.format("`%s` %s,",column.getName(),column.getType())));
 
             try {
-                Statement statement = connection.getConnection().createStatement();
-                statement.executeUpdate(StringUtils.removeLastChar(query.toString()) + ");");
-                statement.close();
+                this.update(StringUtils.removeLastChar(query.toString()) + ");");
             } catch (SQLException ex) {
                 ex.printStackTrace();
             }
@@ -124,21 +124,19 @@ public class Table {
 
     /**
      * Get all items from table
-     * @return a result set with all the entries of the table
+     * @return a future with all the entries of the table, completed exceptionally if the query fails.
+     * The result set must be closed after reading it, this also closes its statement and gives a pooled connection
+     * back to its pool. With a pooled connection, reading all the rows also closes it
      */
     public CompletableFuture<ResultSet> all() {
         CompletableFuture<ResultSet> future = new CompletableFuture<>();
 
         this.run(() -> {
             try {
-                PreparedStatement statement = connection.getConnection()
-                        .prepareStatement(String.format(Queries.builder().query(Queries.ALL).table(name).build(), getName()));
-
-                ResultSet resultSet = statement.executeQuery();
-                future.complete(resultSet);
-                statement.close();
+                future.complete(this.query(Queries.builder().query(Queries.ALL).table(name).build()));
             } catch (SQLException e) {
                 e.printStackTrace();
+                future.completeExceptionally(e);
             }
         });
 
@@ -174,16 +172,7 @@ public class Table {
 
                 builder.append(");");
 
-                final PreparedStatement statement = connection.getConnection().prepareStatement(builder.toString());
-
-                int i = 1;
-                for (Object obj : map.values()) {
-                    statement.setObject(i,obj);
-                    i++;
-                }
-
-                statement.executeUpdate();
-                statement.close();
+                this.update(builder.toString(), map.values().toArray());
             } catch (SQLException ex) {
                 ex.printStackTrace();
             }
@@ -196,9 +185,7 @@ public class Table {
     public void clear() {
         this.run(() -> {
             try {
-                Statement statement = connection.getConnection().createStatement();
-                statement.executeUpdate(Queries.builder().query(Queries.CLEAR).table(name).build());
-                statement.close();
+                this.update(Queries.builder().query(Queries.CLEAR).table(name).build());
             } catch (SQLException ex) {
                 ex.printStackTrace();
             }
@@ -209,20 +196,17 @@ public class Table {
      * Remove something from the table
      * @param key key to find
      * @param value Value of the key
-     * @return A completable future with the amount of the affected tables
+     * @return A completable future with the amount of the affected tables, completed exceptionally if the query fails
      */
     public CompletableFuture<Integer> removeWhere(String key, Object value) {
         final CompletableFuture<Integer> completableFuture = new CompletableFuture<>();
 
         this.run(() -> {
             try {
-                final PreparedStatement statement = getConnection().prepareStatement(Queries.builder().query(Queries.DELETE_WHERE).table(name).keys(key).build());
-                statement.setObject(1, value);
-
-                completableFuture.complete(statement.executeUpdate());
-                statement.close();
+                completableFuture.complete(this.update(Queries.builder().query(Queries.DELETE_WHERE).table(name).keys(key).build(), new Object[]{value}));
             } catch (SQLException e) {
                 e.printStackTrace();
+                completableFuture.completeExceptionally(e);
             }
         });
 
@@ -243,24 +227,123 @@ public class Table {
      * Find something inside the table
      * @param key Key to find
      * @param value Value to find
-     * @return A ResultSet
+     * @return A future with the matching entries, completed exceptionally if the query fails.
+     * The result set must be closed after reading it, this also closes its statement and gives a pooled connection
+     * back to its pool. With a pooled connection, reading all the rows also closes it
      */
     public CompletableFuture<ResultSet> find(String key, Object value) {
         final CompletableFuture<ResultSet> completableFuture = new CompletableFuture<>();
 
         this.run(() -> {
             try {
-                final PreparedStatement statement = getConnection().prepareStatement(Queries.builder().query(Queries.FIND).table(name).keys(key).build());
-                statement.setObject(1, value);
-
-                completableFuture.complete(statement.executeQuery());
-                statement.closeOnCompletion();
+                completableFuture.complete(this.query(Queries.builder().query(Queries.FIND).table(name).keys(key).build(), new Object[]{value}));
             } catch (SQLException e) {
                 e.printStackTrace();
+                completableFuture.completeExceptionally(e);
             }
         });
 
         return completableFuture;
+    }
+
+    /**
+     * Run an update and release its resources
+     * @param sql Query to execute
+     * @param parameters Parameters of the query
+     * @return amount of the affected rows
+     * @throws SQLException if something goes wrong
+     */
+    private int update(String sql, Object... parameters) throws SQLException {
+        final Connection connection = getConnection();
+
+        try (Connection ignored = this.connection.isPooled() ? connection : null;
+             PreparedStatement statement = connection.prepareStatement(sql)) {
+            for (int i = 0; i < parameters.length; i++) {
+                statement.setObject(i + 1, parameters[i]);
+            }
+
+            return statement.executeUpdate();
+        }
+    }
+
+    /**
+     * Run a query, its resources are released together with the result set
+     * @param sql Query to execute
+     * @param parameters Parameters of the query
+     * @return the open result set
+     * @throws SQLException if something goes wrong, the resources are already released
+     */
+    private ResultSet query(String sql, Object... parameters) throws SQLException {
+        final Connection connection = getConnection();
+        PreparedStatement statement = null;
+
+        try {
+            statement = connection.prepareStatement(sql);
+
+            for (int i = 0; i < parameters.length; i++) {
+                statement.setObject(i + 1, parameters[i]);
+            }
+
+            ResultSet resultSet = statement.executeQuery();
+            // Must be set before handing out the result set, the caller may close it right away
+            statement.closeOnCompletion();
+            return this.connection.isPooled() ? releasing(resultSet, connection) : resultSet;
+        } catch (SQLException | RuntimeException e) {
+            closeSuppressed(statement, e);
+            if (this.connection.isPooled()) {
+                closeSuppressed(connection, e);
+            }
+            throw e;
+        }
+    }
+
+    private static void closeSuppressed(AutoCloseable closeable, Exception cause) {
+        if (closeable == null) return;
+
+        try {
+            closeable.close();
+        } catch (Exception e) {
+            cause.addSuppressed(e);
+        }
+    }
+
+    /**
+     * Wrap a result set to give its connection back to the pool when it is closed or all the rows have been read
+     * @param resultSet Result set to wrap
+     * @param connection Pooled connection of the result set
+     * @return the wrapped result set
+     */
+    private static ResultSet releasing(ResultSet resultSet, Connection connection) {
+        final boolean[] exhausted = {false};
+
+        return (ResultSet) Proxy.newProxyInstance(Table.class.getClassLoader(), new Class<?>[]{ResultSet.class}, (proxy, method, args) -> {
+            switch (method.getName()) {
+                case "equals":
+                    return proxy == args[0];
+                case "hashCode":
+                    return System.identityHashCode(proxy);
+                case "close":
+                    try (Connection ignored = connection) {
+                        resultSet.close();
+                    }
+                    return null;
+                case "next":
+                    if (exhausted[0]) return false;
+                    if (resultSet.next()) return true;
+
+                    exhausted[0] = true;
+                    try (Connection ignored = connection) {
+                        resultSet.close();
+                    }
+                    return false;
+                default:
+                    try {
+                        return method.invoke(resultSet, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+            }
+        });
     }
 
     /**
@@ -279,7 +362,7 @@ public class Table {
     }
 
     /**
-     * @return Connection
+     * @return Connection, it must be closed after using it if the handler {@link IConnectionHandler#isPooled()}
      * @throws SQLException if something goes wrong
      */
     public Connection getConnection() throws SQLException {

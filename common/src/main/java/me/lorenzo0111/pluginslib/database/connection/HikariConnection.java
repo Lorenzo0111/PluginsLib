@@ -21,6 +21,11 @@ public class HikariConnection implements IConnectionHandler {
     }
 
     @Override
+    public boolean isPooled() {
+        return true;
+    }
+
+    @Override
     public void close() {
         dataSource.close();
     }
